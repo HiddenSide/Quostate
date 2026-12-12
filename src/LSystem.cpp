@@ -140,6 +140,9 @@ struct LSystemModule : Module {
     };
     PrecomputedRecompile precomputed;
     double samplesPerPulse = 0.0;    // measured interval between edges, in samples
+    // Measured clock tempo in BPM (1 pulse = 1 quarter note). Read by the UI
+    // thread when randomizing rules; 120 until a tempo is measured.
+    std::atomic<float> currentBpm{120.f};
     double lastAppliedSpp = 0.0;     // last tempo that was re-anchored (Part 3 / tempo change)
     int64_t lastEdgeSamplePos = -1;  // sampleCounter of the last edge
     double fracPos = 0.0;            // position [0..1+) within the current pulse
@@ -447,6 +450,9 @@ struct LSystemModule : Module {
         cfg.listFieldMaxChars = LIST_FIELD_MAX_CHARS;
         cfg.gradeMin = gradeMin;
         cfg.gradeMax = gradeMax;
+        // Current tempo drives duration choice; 120 BPM when no clock is
+        // connected (or the tempo hasn't been measured yet).
+        cfg.bpm = currentBpm.load(std::memory_order_relaxed);
 
         lgen::GeneratedRuleSet result =
             lgen::generateAll((lgen::GenStyle)genStyle, seedText, cfg);
@@ -1064,6 +1070,12 @@ struct LSystemModule : Module {
                         }
                     } else if (gap >= (double)CLOCK_MIN_PULSE_SAMPLES) {
                         samplesPerPulse = gap;
+                    }
+                    // Publish BPM for the rule generator (1 pulse = 1 beat).
+                    if (samplesPerPulse > 0.0) {
+                        float bpm = (float)(60.0 * (double)args.sampleRate / samplesPerPulse);
+                        if (bpm >= 1.f && bpm <= 1000.f)
+                            currentBpm.store(bpm, std::memory_order_relaxed);
                     }
                 }
                 lastEdgeSamplePos = sampleCounter;

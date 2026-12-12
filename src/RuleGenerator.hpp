@@ -16,6 +16,67 @@
 namespace lgen {
 
 // =======================================================================
+// Tempo-aware durations
+// =======================================================================
+// Picks a duration token (in pulses) whose real-time length is close to
+// targetSeconds at the given tempo. This is what keeps generated rhythms
+// musical whether the clock runs at 60 or 200 BPM: at fast tempo it prefers
+// longer note values, at slow tempo shorter ones, so a step always lasts a
+// sensible amount of wall-clock time instead of a fixed fraction of a pulse.
+struct DurCand { const char* tok; float pulses; };
+inline const DurCand* durationCandidates(size_t& n) {
+    static const DurCand cands[] = {
+        {"1/8", 0.125f}, {"1/6", 1.f / 6.f}, {"1/4", 0.25f}, {"1/3", 1.f / 3.f},
+        {"1/2", 0.5f},   {"2/3", 2.f / 3.f}, {"3/4", 0.75f}, {"1", 1.f},
+        {"3/2", 1.5f},   {"2", 2.f},         {"3", 3.f},     {"4", 4.f},
+    };
+    n = sizeof(cands) / sizeof(cands[0]);
+    return cands;
+}
+
+// Deterministic: the candidate whose real-time length is closest to
+// targetSeconds at the given tempo. At 120 BPM a 0.125 s target is exactly
+// "1/4", so a reference-tempo groove is left untouched.
+inline std::string nearestDurationToken(float bpm, float targetSeconds) {
+    if (!(bpm > 0.f) || !std::isfinite(bpm)) bpm = 120.f;
+    float targetPulses = targetSeconds * bpm / 60.f;
+    size_t N;
+    const DurCand* cands = durationCandidates(N);
+    const char* best = cands[0].tok;
+    float bestD = 1e9f;
+    for (size_t k = 0; k < N; k++) {
+        float d = std::fabs(cands[k].pulses - targetPulses);
+        if (d < bestD) { bestD = d; best = cands[k].tok; }
+    }
+    return best;
+}
+
+inline std::string pickDurationToken(std::mt19937& rng, float bpm,
+                                     float targetSeconds, float spread) {
+    size_t N;
+    const DurCand* cands = durationCandidates(N);
+    if (!(bpm > 0.f) || !std::isfinite(bpm)) bpm = 120.f;
+    float secPerPulse = 60.f / bpm;
+    float targetPulses = targetSeconds / secPerPulse;
+    if (targetPulses < 0.05f) targetPulses = 0.05f;
+    float sigma = std::max(0.12f, spread * targetPulses);
+    float w[N];
+    float tot = 0.f;
+    for (size_t k = 0; k < N; k++) {
+        float d = (cands[k].pulses - targetPulses) / sigma;
+        w[k] = std::exp(-0.5f * d * d);
+        tot += w[k];
+    }
+    std::uniform_real_distribution<float> dist(0.f, tot);
+    float r = dist(rng), acc = 0.f;
+    for (size_t k = 0; k < N; k++) {
+        acc += w[k];
+        if (r <= acc) return cands[k].tok;
+    }
+    return cands[N - 1].tok;
+}
+
+// =======================================================================
 // Types and configuration
 // =======================================================================
 
@@ -38,9 +99,10 @@ struct GenProfile {
     float glideProb = 0.20f;
     float repeatProb = 0.30f;
     float branchExitProb = 0.35f;
-// Candidate durations as text, in multiples/fractions of ONE CLOCK PULSE
-// of clock ("1" = one full pulse, "1/4" = a quarter pulse).
-    std::vector<const char*> durations;
+// Target real-time length of a "normal" step, in seconds. Durations are drawn
+// around it using the current tempo (see pickDurationToken), so the same style
+// stays musical at any clock speed.
+    float stepSeconds = 0.5f;
 };
 
 // Environment parameters that the generator needs to know.
@@ -50,6 +112,9 @@ struct GeneratorConfig {
     int listFieldMaxChars = 24;
     int gradeMin = -8;
     int gradeMax = 16;
+    // Tempo of the incoming clock in BPM (the module passes 120 when no
+    // clock is connected). Used to choose musically-sized durations.
+    float bpm = 120.f;
 };
 
 // Result of a complete generation.
@@ -77,7 +142,7 @@ inline GenProfile getProfileForStyle(GenStyle style) {
             p.glideProb = 0.35f;
             p.repeatProb = 0.45f;
             p.branchExitProb = 0.30f;
-            p.durations = {"1/4", "1/8", "1/2", "1/3"};
+            p.stepSeconds = 0.30f; // short, driving
             break;
         case STYLE_AMBIENT:
             p.minSteps = 1;
@@ -90,7 +155,7 @@ inline GenProfile getProfileForStyle(GenStyle style) {
             p.glideProb = 0.30f;
             p.repeatProb = 0.35f;
             p.branchExitProb = 0.40f;
-            p.durations = {"1", "2", "1/2", "3/4"};
+            p.stepSeconds = 0.95f; // long, breathing
             break;
         case STYLE_COMPLEX_CHAOS:
             p.minSteps = 2;
@@ -103,21 +168,23 @@ inline GenProfile getProfileForStyle(GenStyle style) {
             p.glideProb = 0.25f;
             p.repeatProb = 0.35f;
             p.branchExitProb = 0.50f;
-            p.durations = {"1/4", "1/2", "1", "3/4", "1/3"};
+            p.stepSeconds = 0.40f;
             break;
         case STYLE_MELODIC:
         default:
+            // Clean and singable: mostly fixed contour notes with only a
+            // touch of randomness, few rests, no 'l'.
             p.minSteps = 2;
             p.maxSteps = 3;
-            p.rProb = 0.35f;
-            p.kProb = 0.25f;
-            p.lProb = 0.15f;
-            p.listProb = 0.25f;
-            p.restProb = 0.12f;
-            p.glideProb = 0.20f;
-            p.repeatProb = 0.30f;
-            p.branchExitProb = 0.35f;
-            p.durations = {"1/4", "1/2", "1", "3/4"};
+            p.rProb = 0.15f;
+            p.kProb = 0.10f;
+            p.lProb = 0.0f;
+            p.listProb = 0.08f;
+            p.restProb = 0.08f;
+            p.glideProb = 0.18f;
+            p.repeatProb = 0.35f;
+            p.branchExitProb = 0.30f;
+            p.stepSeconds = 0.50f;
             break;
     }
     return p;
@@ -184,21 +251,22 @@ inline void generatePools(std::mt19937& rng, GenStyle style,
     gradePoolOut = dStr;
 
     // ---- 2. Duration pool ------------------------------------
+    // Tempo-aware: pick four distinct durations around the style's target
+    // step length so the 'r' pool stays musical at any clock speed.
+    GenProfile prof = getProfileForStyle(style);
     std::vector<std::pair<std::string, int>> durCandidates;
-    switch (style) {
-        case STYLE_ACID_TECHNO:
-            durCandidates = {{"1/4", 5}, {"1/8", 3}, {"1/2", 2}, {"1/3", 1}};
-            break;
-        case STYLE_AMBIENT:
-            durCandidates = {{"1", 4}, {"2", 2}, {"1/2", 3}, {"3/4", 1}};
-            break;
-        case STYLE_COMPLEX_CHAOS:
-            durCandidates = {{"1/4", 4}, {"1/2", 3}, {"1/3", 2}, {"1", 1}};
-            break;
-        case STYLE_MELODIC:
-        default:
-            durCandidates = {{"1/4", 4}, {"1/2", 3}, {"1", 2}, {"3/4", 1}};
-            break;
+    {
+        static const int weights[] = {4, 3, 2, 1};
+        for (int k = 0; k < 4; k++) {
+            std::string tok;
+            for (int tries = 0; tries < 8; tries++) {
+                tok = pickDurationToken(rng, cfg.bpm, prof.stepSeconds * (float)(k + 1) * 0.5f, 0.28f);
+                bool dup = false;
+                for (auto& e : durCandidates) if (e.first == tok) { dup = true; break; }
+                if (!dup) break;
+            }
+            durCandidates.push_back({tok, weights[k]});
+        }
     }
     std::shuffle(durCandidates.begin(), durCandidates.end(), rng);
 
@@ -237,13 +305,15 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
         pickedGrades.push_back(g);
     }
 
-    std::uniform_int_distribution<int> durDist(0, (int)prof.durations.size() - 1);
+    // Tempo-aware duration helpers (see pickDurationToken).
+    auto durTok = [&](float mul) {
+        return pickDurationToken(rng, cfg.bpm, prof.stepSeconds * mul, 0.30f);
+    };
 
     struct InitiatorDef { int grade; std::string durText; };
     std::vector<InitiatorDef> initiators(cfg.numFields);
     for (int i = 0; i < cfg.numFields; i++) {
-        int di = (i == 0) ? (prof.durations.size() > 1 ? 1 : 0) : durDist(rng);
-        initiators[i] = { pickedGrades[i], prof.durations[di] };
+        initiators[i] = { pickedGrades[i], durTok(i == 0 ? 1.0f : 0.75f) };
     }
 
     // ---- Directed graph: Hamiltonian cycle ------------------------
@@ -321,50 +391,55 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
             int contourDir = 0;
             int prevIntv = 0;
             bool snappedToChord = false;
-            // Body rhythmic cell: 45% single repeated duration (motif
-            // hypnotic), 55% independent draws (variation).
-            bool uniRhythm = prob(rng) < 0.45f;
-            std::string uniDur = prof.durations[durDist(rng)];
+
+            // Motif rhythm: a short cell of tempo-aware durations, reused
+            // across the phrase so the line has a groove instead of noise.
+            int cellLen = 1 + (int)(rng() % 3);
+            std::string cell[3];
+            for (int c = 0; c < cellLen; c++) cell[c] = durTok(0.6f + 0.5f * (float)c);
 
             std::string line = std::to_string(initiators[i].grade) + "," +
                                initiators[i].durText + " -> ";
 
-            int numSteps = stepsDist(rng);
+            // A A B A phrase shape over a base length, with light variation.
+            int baseSteps = stepsDist(rng);
+            int totalSteps = baseSteps * 4;
             bool rUsed = false;
             bool listUsed = false;
             bool lastWasRest = false;
             std::vector<std::string> stepTokens;
             std::vector<bool> glideFlags;
+            std::vector<std::string> motifA; // first phrase, replayed verbatim
+            bool fixedOnly = true;          // safe for a real *N repeat
 
-            for (int s = 0; s < numSteps; s++) {
+            for (int s = 0; s < totalSteps; s++) {
+                int pos = s % baseSteps;
+                int phrase = s / baseSteps; // 0=A 1=A' 2=B 3=A''
+                bool replayA = (phrase == 1 || phrase == 3) && !motifA.empty();
                 float pG = prob(rng);
-                float pD = prob(rng);
                 std::string gStr;
-                std::string dStr;
 
-                // Degree
-                if (pG < prof.restProb && !lastWasRest && s > 0) {
+                if (replayA && pos < (int)motifA.size()) {
+                    // Repeat the A phrase (sometimes transposed a little).
+                    gStr = motifA[pos];
+                } else if (pos == 0) {
+                    // Downbeat of each phrase: anchor on a chord tone.
+                    if (!snappedToChord || phrase == 2) {
+                        contourCur = nearestChordTone(contourCur);
+                        snappedToChord = true;
+                    }
+                    gStr = std::to_string(contourCur);
+                } else if (pG < prof.restProb && !lastWasRest) {
                     gStr = "s";
-                    lastWasRest = true;
                 } else if (pG < prof.restProb + prof.rProb) {
                     gStr = "r";
                     rUsed = true;
-                    lastWasRest = false;
                 } else if (rUsed && pG < prof.restProb + prof.rProb + prof.kProb) {
-                    if (prob(rng) < 0.4f) {
-                        int off = offsetDist(rng);
-                        gStr = "k+" + std::to_string(off);
-                    } else if (prob(rng) < 0.2f) {
-                        int off = offsetDist(rng);
-                        gStr = "k-" + std::to_string(off);
-                    } else {
-                        gStr = "k";
-                    }
-                    lastWasRest = false;
-                } else if (listUsed &&
-                           pG < prof.restProb + prof.rProb + prof.kProb + prof.lProb) {
+                    if (prob(rng) < 0.4f) gStr = "k+" + std::to_string(offsetDist(rng));
+                    else if (prob(rng) < 0.2f) gStr = "k-" + std::to_string(offsetDist(rng));
+                    else gStr = "k";
+                } else if (listUsed && pG < prof.restProb + prof.rProb + prof.kProb + prof.lProb) {
                     gStr = "l";
-                    lastWasRest = false;
                 } else if (pG < prof.restProb + prof.rProb + prof.kProb +
                                     prof.lProb + prof.listProb) {
                     int c1 = pickedGrades[rng() % pickedGrades.size()];
@@ -372,42 +447,48 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
                     if (c1 == c2) c2 = (c1 == 1 ? 5 : 1);
                     gStr = "<" + std::to_string(c1) + "," + std::to_string(c2) + ">";
                     listUsed = true;
-                    lastWasRest = false;
                 } else {
-                    // Fixed degree: contour walker. The first fixed degree
-                    // of the phrase adjusts to the nearest chord pitch.
-                    if (!snappedToChord) {
-                        contourCur = nearestChordTone(contourCur);
-                        snappedToChord = true;
-                    }
+                    // Contour walker: mostly stepwise, recovering after jumps.
                     int iv = pickInterval(contourDir, prevIntv);
                     prevIntv = iv;
                     contourCur = std::max(cfg.gradeMin,
                               std::min(cfg.gradeMax, contourCur + iv));
                     gStr = std::to_string(contourCur);
-                    lastWasRest = false;
                 }
 
-                // Duration
-                if (lastWasRest) {
-                    dStr = uniRhythm ? uniDur : prof.durations[durDist(rng)];
-                } else if (pD < prof.rProb * 0.5f) {
-                    dStr = "r";
-                } else if (rUsed && pD < (prof.rProb * 0.5f) + prof.kProb * 0.5f) {
-                    dStr = "k";
-                } else if (pD < 0.25f && prof.durations.size() >= 2) {
-                    int di1 = rng() % prof.durations.size();
-                    int di2 = (di1 + 1) % prof.durations.size();
-                    dStr = std::string("<") + prof.durations[di1] + "," +
-                           prof.durations[di2] + ">";
-                } else {
-                    dStr = uniRhythm ? uniDur : prof.durations[durDist(rng)];
-                }
+                lastWasRest = (gStr == "s");
+                if (phrase == 0) motifA.push_back(gStr);
+                if (gStr.find_first_of("rkls<") != std::string::npos) fixedOnly = false;
+
+                // Duration: reuse the motif cell, with a rest given a beat.
+                std::string dStr;
+                if (lastWasRest) dStr = durTok(1.0f);
+                else dStr = cell[pos % cellLen];
+                if (dStr.find_first_of("rkl<") != std::string::npos) fixedOnly = false;
 
                 stepTokens.push_back(gStr + "," + dStr);
-                bool canGlide = (!lastWasRest && s < numSteps - 1 &&
+                bool canGlide = (!lastWasRest && s < totalSteps - 1 &&
                                  prob(rng) < prof.glideProb);
                 glideFlags.push_back(canGlide);
+            }
+
+            // Fit within the field: keep whole phrases from the start (so the
+            // A A B A shape survives as A A or A A B), trimming the tail.
+            {
+                size_t budget = (size_t)cfg.ruleFieldMaxChars;
+                size_t exitGuess = 8; // room for " -> exit,dup" below
+                size_t used = line.size() + exitGuess;
+                size_t keep = 0;
+                for (size_t s = 0; s < stepTokens.size(); s++) {
+                    used += stepTokens[s].size() + 1;
+                    if (used > budget) break;
+                    keep = s + 1;
+                }
+                if (keep < stepTokens.size()) {
+                    stepTokens.resize(keep);
+                    glideFlags.resize(keep);
+                }
+                if (stepTokens.empty()) { attempts = 20; break; }
             }
 
             // Glide
@@ -418,23 +499,18 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
                 }
             }
 
-            // Output routing step
+            // Output routing step: one explicit exit into the next rule of
+            // the cycle. A branch shortcut is only taken occasionally so the
+            // progression stays perceivable.
             int targetMain = cycleNext[i];
+            int targetBranch = 0;
+            if (targetBranch == targetMain) targetBranch = order[(i + 3) % cfg.numFields];
             std::string exitStep;
-            if (prob(rng) < prof.branchExitProb && i != targetMain) {
-                int targetBranch = 0; // Shortcut back to tonic or another theme
-                if (targetBranch == targetMain)
-                    targetBranch = order[(i + 3) % cfg.numFields];
-                int gA = initiators[targetMain].grade;
-                int gB = initiators[targetBranch].grade;
-                if (gA != gB) {
-                    exitStep = "<" + std::to_string(gA) + ":3," +
-                               std::to_string(gB) + ":1>," +
-                               initiators[targetMain].durText;
-                } else {
-                    exitStep = std::to_string(gA) + "," +
-                               initiators[targetMain].durText;
-                }
+            if (prob(rng) < prof.branchExitProb * 0.5f && i != targetMain &&
+                initiators[targetMain].grade != initiators[targetBranch].grade) {
+                exitStep = "<" + std::to_string(initiators[targetMain].grade) + ":3," +
+                           std::to_string(initiators[targetBranch].grade) + ":1>," +
+                           initiators[targetMain].durText;
             } else {
                 exitStep = std::to_string(initiators[targetMain].grade) + "," +
                            initiators[targetMain].durText;
@@ -445,10 +521,10 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
             }
             line += exitStep;
 
-            // Repetition *N
-            if (prob(rng) < prof.repeatProb) {
-                int reps = (style == STYLE_AMBIENT || style == STYLE_ACID_TECHNO)
-                    ? (prob(rng) < 0.5f ? 4 : 2) : 2;
+            // Repetition *N: only when the body is fully deterministic, so the
+            // repeat is a real repeat (r/list draws would differ each time).
+            if (fixedOnly && prob(rng) < prof.repeatProb) {
+                int reps = (style == STYLE_AMBIENT) ? (prob(rng) < 0.5f ? 4 : 2) : 2;
                 line += " *" + std::to_string(reps);
             }
 
@@ -678,6 +754,18 @@ inline GeneratedRuleSet generateAll(GenStyle style,
     if (style == STYLE_ACID_TECHNO) {
         generateAcidRules(rng, cfg, result.rules,
                           result.gradePool, result.durationPool);
+        // Acid keeps its hand-tuned 16th-note groove. Its 1/4 steps are only
+        // rescaled to hold a roughly constant real-time density when the clock
+        // is far from 120 BPM; at 120 BPM the token stays exactly 1/4, so the
+        // pattern is unchanged at the reference tempo.
+        std::string scaled = nearestDurationToken(cfg.bpm, 0.125f);
+        if (scaled != "1/4") {
+            for (auto& rule : result.rules) {
+                size_t p;
+                while ((p = rule.find(",1/4")) != std::string::npos)
+                    rule.replace(p, 4, "," + scaled);
+            }
+        }
     } else {
         generatePools(rng, style, cfg, result.gradePool, result.durationPool);
         generateRules(rng, style, cfg, result.rules);

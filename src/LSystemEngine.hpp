@@ -604,7 +604,12 @@ inline bool parseRuleLine(const std::string& lineRaw, RuleTable& table, std::str
 
 class LSystemEngine {
 public:
-    void setRules(RuleTable table) { rules = std::move(table); }
+    void setRules(RuleTable table) {
+        rules = std::move(table);
+        // Reserve ahead so pickProduction() never rehashes on the audio thread.
+        productionCycleIndex.clear();
+        productionCycleIndex.reserve(rules.size());
+    }
     void setKeyOrder(std::unordered_map<RuleKey, int, RuleKeyHash> order) { keyOrder = std::move(order); }
     // Parallel to the RuleTable: for each key, the field row indices (top to bottom)
     // that contributed a production, in the same order as the productions vector.
@@ -890,10 +895,16 @@ private:
 
     const Production& pickProduction(const RuleKey& key, const std::vector<Production>& list, size_t& usedIndexOut) {
         if (list.size() == 1) { usedIndexOut = 0; return list[0]; }
-        size_t& idx = productionCycleIndex[key];
+        // Never let this grow/rehash on the audio thread: capacity is reserved
+        // in setRules(), and we only update an existing slot or insert within
+        // that reserved capacity.
+        auto it = productionCycleIndex.find(key);
+        size_t idx = (it != productionCycleIndex.end()) ? it->second : 0;
         usedIndexOut = idx % list.size();
         const Production& p = list[usedIndexOut];
-        idx = (idx + 1) % list.size();
+        size_t next = (idx + 1) % list.size();
+        if (it != productionCycleIndex.end()) it->second = next;
+        else productionCycleIndex.emplace(key, next);
         return p;
     }
 
@@ -970,7 +981,9 @@ private:
         suppressEndSignalsOnce = false;
 
         // Stash for the whole rule firing so Step indices are exact.
+        // Reserve up front so the inner push_backs never reallocate.
         std::vector<std::vector<ResolvedEvent>> repBuf(prod.repeatCount);
+        for (auto& rb : repBuf) rb.reserve(prod.symbols.size());
         for (int rep = 0; rep < prod.repeatCount; rep++) {
             size_t n = prod.symbols.size();
             std::vector<GradeValue> resolvedGrades(n);

@@ -43,11 +43,15 @@ struct LSExpanderModule : Module {
     // Expander -> LSystem traffic goes into the LSystem's own buffers.
     lsxp::LSystemToExpander cached; // last payload read (for display/outputs)
     bool linked = false;
-    std::string scaleName = "--";
-    std::string rootName = "--";
-    std::string degreeText = "--";
-    std::string noteText = "--";
-    std::string ruleText = "--";
+    // Plain char buffers, not std::string: process() (audio thread) fills them
+    // while draw() (UI thread) reads them. Writing a fixed char array is far
+    // less dangerous than mutating a std::string under a concurrent reader.
+    static constexpr size_t TEXT_MAX = 64;
+    char scaleName[TEXT_MAX] = "--";
+    char rootName[TEXT_MAX] = "--";
+    char degreeText[TEXT_MAX] = "--";
+    char noteText[TEXT_MAX] = "--";
+    char ruleText[TEXT_MAX] = "--";
 
     LSExpanderModule() {
         config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -87,6 +91,13 @@ struct LSExpanderModule : Module {
             rightExpander.module->model->slug == "LSystem")
             return cachedHost = rightExpander.module;
         return cachedHost = nullptr;
+    }
+
+    // Bounded copy into a fixed buffer (safe to fill from the audio thread).
+    static void setText(char (&dst)[TEXT_MAX], const std::string& s) {
+        size_t n = std::min(s.size(), TEXT_MAX - 1);
+        std::memcpy(dst, s.data(), n);
+        dst[n] = '\0';
     }
 
     static std::string noteName(float voct) {
@@ -163,8 +174,11 @@ struct LSExpanderModule : Module {
             outputs[DEGREE_OUTPUT].setVoltage(0.f);
             outputs[STEP_OUTPUT].setChannels(1);
             outputs[STEP_OUTPUT].setVoltage(0.f);
-            scaleName = "not connected";
-            rootName = degreeText = noteText = ruleText = "--";
+            setText(scaleName, "not connected");
+            setText(rootName, "--");
+            setText(degreeText, "--");
+            setText(noteText, "--");
+            setText(ruleText, "--");
             return;
         }
 
@@ -274,13 +288,13 @@ struct LSExpanderModule : Module {
         // NVG widgets on the UI thread and don't need per-frame updates.
         if (frameCount % 64 == 0) {
             int ch = std::min(displayChannel, nCh - 1);
-            scaleName = cached.externalScale ? "External"
-                : getScalePresets()[std::max(0, std::min((int)getScalePresets().size() - 1, cached.scaleIndex))].name;
-            rootName = noteName(cached.rootVoct);
+            setText(scaleName, cached.externalScale ? "External"
+                : getScalePresets()[std::max(0, std::min((int)getScalePresets().size() - 1, cached.scaleIndex))].name);
+            setText(rootName, noteName(cached.rootVoct));
             // DEGREE and NOTE are separate readouts (own boxes on the panel).
             if (cached.isRest[ch] || cached.isSilent[ch]) {
-                degreeText = "s";
-                noteText = "--";
+                setText(degreeText, "s");
+                setText(noteText, "--");
             } else {
                 int zb = cached.absDegree[ch] - 1;
                 int degIn = floorMod(zb, sLen) + 1;
@@ -301,10 +315,10 @@ struct LSExpanderModule : Module {
                 }
                 bool showCents = (scaleModeIn == lsxp::MODE_STD_7CH || scaleModeIn == lsxp::MODE_PENTA_5CH ||
                                   scaleModeIn == lsxp::MODE_LIBRE || cached.externalScale);
-                noteText = showCents ? noteNameCents(pitch) : noteName(pitch);
-                degreeText = deg;
+                setText(noteText, showCents ? noteNameCents(pitch) : noteName(pitch));
+                setText(degreeText, deg);
             }
-            ruleText = std::to_string(std::max(0, cached.ruleIdx[ch]) + 1);
+            setText(ruleText, std::to_string(std::max(0, cached.ruleIdx[ch]) + 1));
         }
     }
 
@@ -363,12 +377,12 @@ inline std::shared_ptr<window::Font> getExpFont() {
 
 struct ExpText : TransparentWidget {
     LSExpanderModule* module = nullptr;
-    std::string LSExpanderModule::* field = nullptr;
+    char (LSExpanderModule::*field)[LSExpanderModule::TEXT_MAX] = nullptr;
     bool center = false;
     bool twoLine = false;
     float fontMm = 2.1167f; // ~6pt
     void draw(const DrawArgs& args) override {
-        std::string t = (module && field) ? (module->*field) : "--";
+        std::string t = (module && field) ? std::string(module->*field) : "--";
         auto font = getExpFont();
         if (!font || font->handle < 0) return;
         nvgFontFaceId(args.vg, font->handle);
@@ -467,7 +481,7 @@ struct LSExpanderWidget : ModuleWidget {
         addParam(createParamCentered<QuoButton>(mm2px(Vec(30.0739f, 68.0071f)), module, LSExpanderModule::CHANNEL_PARAM));
 
         auto addText = [&](float x, float y, float w, float h,
-                           std::string LSExpanderModule::* f, bool center, bool twoLine, float fmm) {
+                           char (LSExpanderModule::*f)[LSExpanderModule::TEXT_MAX], bool center, bool twoLine, float fmm) {
             ExpText* t = new ExpText;
             t->box.pos = mm2px(Vec(x, y));
             t->box.size = mm2px(Vec(w, h));

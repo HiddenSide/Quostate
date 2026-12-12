@@ -68,7 +68,9 @@ struct LSystemModule : Module {
     RuleKey fieldKeyCommitted[NUM_FIELDS];
     bool fieldKeyCommittedValid[NUM_FIELDS] = {};
 
-    int activeField = -1;
+    // Written by the audio thread (which rule row fired) and read by the UI
+    // thread for the row highlight, so it must be atomic.
+    std::atomic<int> activeField{-1};
 
     // Toggled by the momentary RUN_PARAM button (see process()); this is the
     // actual persistent run/stop state, since the CKD6 button itself springs

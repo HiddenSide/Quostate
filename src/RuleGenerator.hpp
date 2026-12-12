@@ -145,17 +145,17 @@ inline GenProfile getProfileForStyle(GenStyle style) {
             p.stepSeconds = 0.30f; // short, driving
             break;
         case STYLE_AMBIENT:
-            p.minSteps = 1;
+            p.minSteps = 2;
             p.maxSteps = 2;
-            p.rProb = 0.40f;
-            p.kProb = 0.25f;
-            p.lProb = 0.20f;
-            p.listProb = 0.35f;
-            p.restProb = 0.08f;
+            p.rProb = 0.32f;
+            p.kProb = 0.22f;
+            p.lProb = 0.15f;
+            p.listProb = 0.28f;
+            p.restProb = 0.16f; // breathing: silences are part of the style
             p.glideProb = 0.30f;
-            p.repeatProb = 0.35f;
+            p.repeatProb = 0.60f;
             p.branchExitProb = 0.40f;
-            p.stepSeconds = 0.95f; // long, breathing
+            p.stepSeconds = 1.25f; // long, breathing
             break;
         case STYLE_COMPLEX_CHAOS:
             p.minSteps = 2;
@@ -166,9 +166,9 @@ inline GenProfile getProfileForStyle(GenStyle style) {
             p.listProb = 0.40f;
             p.restProb = 0.15f;
             p.glideProb = 0.25f;
-            p.repeatProb = 0.35f;
+            p.repeatProb = 0.45f;
             p.branchExitProb = 0.50f;
-            p.stepSeconds = 0.40f;
+            p.stepSeconds = 0.50f;
             break;
         case STYLE_MELODIC:
         default:
@@ -182,9 +182,9 @@ inline GenProfile getProfileForStyle(GenStyle style) {
             p.listProb = 0.08f;
             p.restProb = 0.08f;
             p.glideProb = 0.18f;
-            p.repeatProb = 0.35f;
+            p.repeatProb = 0.55f;
             p.branchExitProb = 0.30f;
-            p.stepSeconds = 0.50f;
+            p.stepSeconds = 0.60f;
             break;
     }
     return p;
@@ -394,23 +394,36 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
 
             // Motif rhythm: a short cell of tempo-aware durations, reused
             // across the phrase so the line has a groove instead of noise.
+            // Multipliers lean long so the line breathes instead of stuttering.
             int cellLen = 1 + (int)(rng() % 3);
             std::string cell[3];
-            for (int c = 0; c < cellLen; c++) cell[c] = durTok(0.6f + 0.5f * (float)c);
+            for (int c = 0; c < cellLen; c++) cell[c] = durTok(0.75f + 0.55f * (float)c);
 
             std::string line = std::to_string(initiators[i].grade) + "," +
                                initiators[i].durText + " -> ";
 
             // A A B A phrase shape over a base length, with light variation.
-            int baseSteps = stepsDist(rng);
+            // At least 2 steps per phrase: a 1-step phrase repeated is just the
+            // same note hammered 4 times.
+            int baseSteps = std::max(2, stepsDist(rng));
             int totalSteps = baseSteps * 4;
             bool rUsed = false;
             bool listUsed = false;
             bool lastWasRest = false;
             std::vector<std::string> stepTokens;
+            std::vector<std::string> gradeToks; // grade part of each step (glide check)
             std::vector<bool> glideFlags;
             std::vector<std::string> motifA; // first phrase, replayed verbatim
             bool fixedOnly = true;          // safe for a real *N repeat
+            std::string prevGradeStr;       // anti "stuck step" tracking
+
+            // Ambient: one occasional very long tone (8 or 16 beats) per rule.
+            int longAt = -1;
+            std::string longTok;
+            if (style == STYLE_AMBIENT && prob(rng) < 0.40f) {
+                longAt = (int)(rng() % (unsigned)totalSteps);
+                longTok = (prob(rng) < 0.7f) ? "8" : "16";
+            }
 
             for (int s = 0; s < totalSteps; s++) {
                 int pos = s % baseSteps;
@@ -429,7 +442,9 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
                         snappedToChord = true;
                     }
                     gStr = std::to_string(contourCur);
-                } else if (pG < prof.restProb && !lastWasRest) {
+                } else if (pG < prof.restProb * ((pos == baseSteps - 1) ? 2.5f : 1.f) && !lastWasRest) {
+                    // Rests are more likely at the end of a phrase, where they
+                    // read as breathing instead of a dropped note.
                     gStr = "s";
                 } else if (pG < prof.restProb + prof.rProb) {
                     gStr = "r";
@@ -456,27 +471,49 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
                     gStr = std::to_string(contourCur);
                 }
 
+                // Anti "stuck step": two identical fixed notes in a row sound
+                // like a machine gun (and make '^' glide a no-op). Nudge away.
+                bool isFixedNote = !gStr.empty() &&
+                    (isdigit((unsigned char)gStr[0]) || gStr[0] == '-');
+                if (isFixedNote && gStr == prevGradeStr && prob(rng) < 0.9f) {
+                    int g = std::stoi(gStr);
+                    int dir = (rng() & 1u) ? 1 : -1;
+                    int ng = g + dir;
+                    if (ng < cfg.gradeMin || ng > cfg.gradeMax) ng = g - dir;
+                    ng = std::max(cfg.gradeMin, std::min(cfg.gradeMax, ng));
+                    if (ng != g) { gStr = std::to_string(ng); contourCur = ng; }
+                }
+                prevGradeStr = gStr;
+
                 lastWasRest = (gStr == "s");
                 if (phrase == 0) motifA.push_back(gStr);
-                if (gStr.find_first_of("rkls<") != std::string::npos) fixedOnly = false;
+                if (gStr.find_first_of("rkl<") != std::string::npos) fixedOnly = false;
 
                 // Duration: reuse the motif cell, with a rest given a beat.
+                // Ambient reserves one step for a very long tone (8/16).
                 std::string dStr;
-                if (lastWasRest) dStr = durTok(1.0f);
+                if (s == longAt && !lastWasRest) dStr = longTok;
+                else if (lastWasRest) dStr = durTok(style == STYLE_AMBIENT ? 1.3f : 1.0f);
                 else dStr = cell[pos % cellLen];
                 if (dStr.find_first_of("rkl<") != std::string::npos) fixedOnly = false;
 
                 stepTokens.push_back(gStr + "," + dStr);
+                gradeToks.push_back(gStr);
                 bool canGlide = (!lastWasRest && s < totalSteps - 1 &&
                                  prob(rng) < prof.glideProb);
                 glideFlags.push_back(canGlide);
+            }
+
+            // A glide between identical grades does nothing: drop those flags.
+            for (size_t s = 0; s + 1 < gradeToks.size(); s++) {
+                if (glideFlags[s] && gradeToks[s] == gradeToks[s + 1]) glideFlags[s] = false;
             }
 
             // Fit within the field: keep whole phrases from the start (so the
             // A A B A shape survives as A A or A A B), trimming the tail.
             {
                 size_t budget = (size_t)cfg.ruleFieldMaxChars;
-                size_t exitGuess = 8; // room for " -> exit,dup" below
+                size_t exitGuess = 16; // room for " -> exit,dup *4" below
                 size_t used = line.size() + exitGuess;
                 size_t keep = 0;
                 for (size_t s = 0; s < stepTokens.size(); s++) {
@@ -486,6 +523,7 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
                 }
                 if (keep < stepTokens.size()) {
                     stepTokens.resize(keep);
+                    gradeToks.resize(keep);
                     glideFlags.resize(keep);
                 }
                 if (stepTokens.empty()) { attempts = 20; break; }
@@ -521,10 +559,13 @@ inline void generateRules(std::mt19937& rng, GenStyle style,
             }
             line += exitStep;
 
-            // Repetition *N: only when the body is fully deterministic, so the
-            // repeat is a real repeat (r/list draws would differ each time).
-            if (fixedOnly && prob(rng) < prof.repeatProb) {
-                int reps = (style == STYLE_AMBIENT) ? (prob(rng) < 0.5f ? 4 : 2) : 2;
+            // Repetition *N: a true repeat when the body is deterministic; a
+            // short variation-repeat otherwise (r/list redraw each pass, which
+            // suits the evolving styles).
+            if (prob(rng) < prof.repeatProb) {
+                int reps;
+                if (fixedOnly) reps = (style == STYLE_AMBIENT && prob(rng) < 0.5f) ? 4 : 2;
+                else reps = 2;
                 line += " *" + std::to_string(reps);
             }
 

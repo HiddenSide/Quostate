@@ -442,8 +442,19 @@ struct LSystemModule : Module {
     // RuleGenerator.hpp (namespace lgen); here we only feed it the module's
     // config and apply the results back to the module state.
     std::string seedText; // shown/edited in the context menu; numeric or any string (hashed)
+    // True once the user typed/edited the seed field. Until then every
+    // "Randomize Rules" press draws a fresh seed (otherwise the first press
+    // would write a seed back and every later press would reuse it).
+    bool seedUserEdited = false;
 
     void randomizeRules() {
+        // An emptied seed means "back to auto": generate a fresh one now and
+        // keep renewing on later presses, even if a seed was pinned before.
+        if (!seedUserEdited || seedText.empty()) {
+            seedText.clear(); // resolveSeed() generates a new one
+            seedUserEdited = false;
+        }
+
         lgen::GeneratorConfig cfg;
         cfg.numFields = NUM_FIELDS;
         cfg.ruleFieldMaxChars = RULE_FIELD_MAX_CHARS;
@@ -572,6 +583,16 @@ struct LSystemModule : Module {
     void setAutoResetSteps(int steps) {
         autoResetSteps = steps;
         aasPulseCounter = 0;
+    }
+
+    // Changing polyphony must not let the new voices join mid-sequence (they
+    // would start from their own stale state, out of phase with the playing
+    // voice). Restart every voice together at the next downbeat instead.
+    void setNumChannels(int n) {
+        n = std::max(1, std::min(MAX_CHANNELS, n));
+        if (n == numChannels) return;
+        numChannels = n;
+        pendingReset.store(true, std::memory_order_release);
     }
 
     void setScale(int idx) {
@@ -1130,6 +1151,10 @@ struct LSystemModule : Module {
                 }
                 if (pendingReset.exchange(false)) {
                     resetAllEngines();
+                    // The reset already landed exactly on the downbeat, so the
+                    // "wait for the next edge" flag must not swallow this
+                    // pulse's inner ticks (it would stretch the first event).
+                    awaitingClockAfterReset = false;
                 }
                 fireInternalTick(args, true);
             } else if (!awaitingClockAfterReset && !clockFrozen && haveClockTempo &&
@@ -1251,6 +1276,7 @@ struct LSystemModule : Module {
         json_object_set_new(rootJ, "rGradeList", json_string(rGradeListText.c_str()));
         json_object_set_new(rootJ, "rDurationList", json_string(rDurationListText.c_str()));
         json_object_set_new(rootJ, "seedText", json_string(seedText.c_str()));
+        json_object_set_new(rootJ, "seedUserEdited", json_boolean(seedUserEdited));
         json_object_set_new(rootJ, "genStyle", json_integer(genStyle));
         json_object_set_new(rootJ, "evalMode", json_integer((int)evalMode));
         json_object_set_new(rootJ, "gateWidth", json_real(gateWidth));
@@ -1291,6 +1317,8 @@ struct LSystemModule : Module {
         if (rdJ) setRandomDurationListText(json_string_value(rdJ));
         json_t* seedJ = json_object_get(rootJ, "seedText");
         if (seedJ) seedText = json_string_value(seedJ);
+        json_t* seedEditedJ = json_object_get(rootJ, "seedUserEdited");
+        if (seedEditedJ) seedUserEdited = json_is_true(seedEditedJ);
         json_t* gsJ = json_object_get(rootJ, "genStyle");
         if (gsJ) genStyle = std::max(0, std::min((int)NUM_GEN_STYLES - 1, (int)json_integer_value(gsJ)));
         json_t* emJ = json_object_get(rootJ, "evalMode");
@@ -1330,6 +1358,7 @@ struct LSystemModule : Module {
         rGradeListError = false;
         rDurationListError = false;
         seedText.clear();
+        seedUserEdited = false;
         recompileAll();
         resetAllEngines();
     }
@@ -1629,6 +1658,10 @@ struct ListTextField : ui::TextField {
 struct SeedTextField : ui::TextField {
     LSystemModule* module = nullptr;
     int lastTextLen = -1;
+    // Last text known to come from the module (not typed by the user). Lets
+    // commitSeed() tell a real edit from a stale field value: after Randomize
+    // Rules changes the seed, a Deselect must not write the old text back.
+    std::string lastSyncedText;
 
     SeedTextField() { box.size = Vec(140.f, 20.f); }
 
@@ -1650,11 +1683,14 @@ struct SeedTextField : ui::TextField {
         lastTextLen = (int)text.size();
 
         bool focused = (APP->event && APP->event->selectedWidget == this);
-        if (module && !focused && text != module->seedText) {
-            text = module->seedText;
-            cursor = std::min(cursor, (int)text.size());
-            selection = std::min(selection, (int)text.size());
-            lastTextLen = (int)text.size();
+        if (module && !focused) {
+            if (text != module->seedText) {
+                text = module->seedText;
+                cursor = std::min(cursor, (int)text.size());
+                selection = std::min(selection, (int)text.size());
+                lastTextLen = (int)text.size();
+            }
+            lastSyncedText = text;
         }
     }
 
@@ -1662,13 +1698,23 @@ struct SeedTextField : ui::TextField {
         return quoFindCursorIndex(APP->window->vg, text, mousePos.x);
     }
 
+    void commitSeed() {
+        if (!module) return;
+        // Only a real edit pins the seed; a stale field value (e.g. the seed
+        // before a Randomize press) is ignored. Otherwise Randomize Rules
+        // keeps renewing the seed.
+        if (text == lastSyncedText) return;
+        module->seedUserEdited = true;
+        module->seedText = text;
+        lastSyncedText = text;
+    }
     void onAction(const event::Action& e) override {
         TextField::onAction(e);
-        if (module) module->seedText = text;
+        commitSeed();
     }
     void onDeselect(const event::Deselect& e) override {
         TextField::onDeselect(e);
-        if (module) module->seedText = text;
+        commitSeed();
     }
 
     void draw(const DrawArgs& args) override {
@@ -1797,7 +1843,7 @@ struct LSystemModuleWidget : ModuleWidget {
                 std::string label = string::f("%d Channel%s", ch, ch > 1 ? "s" : "");
                 menu->addChild(createCheckMenuItem(label, "",
                     [=]() { return m->numChannels == ch; },
-                    [=]() { m->numChannels = ch; }));
+                    [=]() { m->setNumChannels(ch); }));
             }
         }));
 

@@ -1246,12 +1246,13 @@ struct LSystemModule : Module {
         if (gminJ) gradeMin = (int)json_integer_value(gminJ);
         json_t* gmaxJ = json_object_get(rootJ, "gradeMax");
         if (gmaxJ) gradeMax = (int)json_integer_value(gmaxJ);
+        if (gradeMin > gradeMax) std::swap(gradeMin, gradeMax);
         json_t* siJ = json_object_get(rootJ, "scaleIndex");
         if (siJ) setScale((int)json_integer_value(siJ));
         json_t* rnJ = json_object_get(rootJ, "rootNote");
         if (rnJ) rootNote = (int)json_integer_value(rnJ);
         json_t* chJ = json_object_get(rootJ, "numChannels");
-        if (chJ) numChannels = (int)json_integer_value(chJ);
+        if (chJ) numChannels = std::max(1, std::min(MAX_CHANNELS, (int)json_integer_value(chJ)));
         json_t* rorJ = json_object_get(rootJ, "resetOnRun");
         if (rorJ) resetOnRun = json_is_true(rorJ);
         json_t* eosJ = json_object_get(rootJ, "autoResetSteps");

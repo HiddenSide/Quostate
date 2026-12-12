@@ -278,6 +278,7 @@ case ST_TRANSITION: {
 		json_t* rootJ = json_object();
 		json_object_set_new(rootJ, "curve", json_integer(curveIndex));
 		json_object_set_new(rootJ, "delay", json_integer(delayIndex));
+		json_object_set_new(rootJ, "sameStepChain", json_boolean(sameStepChain));
 		return rootJ;
 	}
 

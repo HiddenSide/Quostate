@@ -87,16 +87,13 @@ inline DegreeResult encodeDegree(int absoluteDegree, int scaleLength) {
     DegreeResult r;
     if (scaleLength < 1) scaleLength = 1;
     int zb = absoluteDegree - 1;
-    // floorDiv/floorMod handle negative degrees correctly (C++ % truncates).
-    int q = zb >= 0 ? zb / scaleLength : -((scaleLength - 1 - zb % scaleLength) % scaleLength == 0 && false ? 0 : 0);
-    // Use portable floor division:
+    // Portable floor division/modulo (C++ % truncates toward zero):
     int d = zb / scaleLength;
     int m = zb % scaleLength;
     if (m != 0 && ((m < 0) != (scaleLength < 0))) { d--; m += scaleLength; }
-    q = d;
     int degIn = m + 1;
     r.degreeInScale = degIn;
-    int meanderOct = q + 4; // center octave offset 4 (range 0-7)
+    int meanderOct = d + 4; // center octave offset 4 (range 0-7)
     if (meanderOct < 0) { meanderOct = 0; r.clipped = true; }
     if (meanderOct > 7) { meanderOct = 7; r.clipped = true; }
     r.relativeOctave = meanderOct;

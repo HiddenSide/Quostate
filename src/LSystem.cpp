@@ -803,7 +803,18 @@ struct LSystemModule : Module {
 
         ResolvedEvent ev;
         bool got;
+        // Bound the loop: a chain of silent routing events (e.g. a rule whose
+        // final step is duration-0 and routes back to itself) must never spin
+        // the audio thread forever. The engine's own expansion guard does not
+        // apply here because it resets on every nextEvent() call.
+        int consumeGuard = 0;
+        static constexpr int MAX_SILENT_CONSUME = 1000;
         do {
+        if (++consumeGuard > MAX_SILENT_CONSUME) {
+            gateHigh[ch] = false;
+            gliding[ch] = false;
+            return;
+        }
         {
             std::lock_guard<std::mutex> lock(engineMutex);
             if (engines[ch].isQueueEmpty() && inputs[EVAL_INPUT].isConnected()) {

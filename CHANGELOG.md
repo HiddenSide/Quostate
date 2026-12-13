@@ -1,5 +1,42 @@
 # Changelog
 
+## Version: "2.4.1"
+
+**LSystem: audio-thread stability**: the silent-event consumption loop is now
+  bounded (a rule ending in a duration-0 routing step that chained into itself
+  could spin the audio thread forever); `activeField` is atomic; the production
+  cycle map and the per-repetition buffers are pre-reserved so they never
+  reallocate while processing; and a deferred reset applied exactly on a clock
+  edge no longer swallows that pulse's inner ticks.
+
+**LSystem: safer patch loading**: `numChannels` is clamped to 1..6 and an
+  inverted `gradeMin`/`gradeMax` range is swapped when reading a patch.
+
+**LSystem: random rule generator reworked**: durations now follow the measured
+  clock tempo (120 BPM when no clock is connected), so generated rhythms stay
+  musical at any speed. Melodic/Ambient/Complex use an A A B A motif with a
+  shared rhythmic cell, chord-tone anchors at phrase starts and a single
+  explicit exit into the next rule. Ambient gets longer notes (including
+  occasional 8- and 16-beat tones) and rests placed at phrase ends. Every style
+  uses `*N` repetition more; consecutive identical steps and no-op glides are
+  avoided; Melodic is cleaner (less `r`, lists, `k` and `l`). Acid/Techno keeps
+  its groove and is only rescaled away from 120 BPM.
+
+**LSystem: Randomize Rules seed**: each press renews the seed unless the user
+  edited it; clearing the seed field returns to automatic renewal.
+
+**LSystem: polyphony change**: changing the number of voices restarts all
+  voices together at the next downbeat instead of letting the new ones join
+  out of phase with the playing voice.
+
+**MorphfastMini**: the Swap button no longer writes knob params from the audio
+  thread (deferred to the UI thread), and `sameStepChain` is saved with the patch.
+
+**LS-Exp**: display text is kept in fixed buffers, avoiding `std::string`
+  mutation while the UI thread reads it.
+
+**CI**: the build workflow also runs on the `dev` branch.
+
 ## Version: "2.4.0"
 
 **LS-Exp: Circle-of-fifths Root output**: a new *Root format OUT* option emits

@@ -207,7 +207,7 @@ If `0` is used in the initiator of a rule, it becomes 1 subpulse.
 
 **Randomize rules style**: Selects the generative profile used when generating rules with "Randomize Rules". *Melodic* favors singable contours (mostly stepwise motion, chord tones on phrase starts, a shared rhythmic cell per rule). *Acid/Techno* builds hypnotic loops around each rule's home degree, with weighted exits that keep rules chained to each other and bar-length completion via `=`. *Ambient* generates sparse, long gestures. *Complex Chaos* maximizes branching, random values, and rule hopping.
 
-**Randomize rules**: Randomizes all rules according to the chosen style. The seed input must be empty to generate a random seed, or it can be entered manually to repeat specific randomizations. e.g. (28222394, myseq1, etc.)
+**Randomize rules**: Randomizes all rules according to the chosen style. Each press draws a new random seed unless a seed has been entered manually (edit the seed field to pin a specific randomization, clear it to go back to random seeds). e.g. (28222394, myseq1, etc.)
 Randomize Rules also generates the two `r` candidate pools according to the selected style.
 
 ## Limitations, tips, and notes:

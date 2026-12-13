@@ -53,8 +53,12 @@ jobs:
         shell: bash
         run: |
           RACK_VERSION="2.6.6"
-          curl -fL -O "https://vcvrack.com/downloads/Rack-SDK-${RACK_VERSION}-${{ matrix.sdk }}.zip"
-          unzip -q "Rack-SDK-${RACK_VERSION}-${{ matrix.sdk }}.zip" -d ..
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_VERSION}-${{ matrix.sdk }}.zip"
+          if [ "${{ matrix.platform }}" = "win" ]; then
+            powershell -Command "Expand-Archive -Path rack-sdk.zip -DestinationPath .. -Force"
+          else
+            unzip -q rack-sdk.zip -d ..
+          fi
 
       - name: Build plugin
         shell: bash

@@ -88,6 +88,10 @@ struct MorphfastMini : Module {
 	// treated as coincident with that edge (tolerates cable latency).
 	bool sameStepChain = true;
 
+	// Swap request: the button is detected on the audio thread, but writing
+	// the knob params must happen on the UI thread (params are UI-owned).
+	std::atomic<bool> swapRequested{false};
+
 	float catchupWindow() const {
 		return std::min(0.0005f, 0.25f * lastPeriod);
 	}
@@ -164,11 +168,8 @@ struct MorphfastMini : Module {
 		const float sampleTime = args.sampleTime;
 
 		// Cyclic buttons and swap: act on press only
-		if (swapTrigger.process(params[SWAP_PARAM].getValue())) {
-			float v = params[INIT_PARAM].getValue();
-			params[INIT_PARAM].setValue(params[TARGET_PARAM].getValue());
-			params[TARGET_PARAM].setValue(v);
-		}
+		if (swapTrigger.process(params[SWAP_PARAM].getValue()))
+			swapRequested.store(true, std::memory_order_release);
 		if (curveTrigger.process(params[CURVE_PARAM].getValue()))
 			curveIndex = (curveIndex + 1) % NUM_CURVES;
 		if (delayTrigger.process(params[DELAY_PARAM].getValue()))
@@ -278,6 +279,7 @@ case ST_TRANSITION: {
 		json_t* rootJ = json_object();
 		json_object_set_new(rootJ, "curve", json_integer(curveIndex));
 		json_object_set_new(rootJ, "delay", json_integer(delayIndex));
+		json_object_set_new(rootJ, "sameStepChain", json_boolean(sameStepChain));
 		return rootJ;
 	}
 
@@ -435,6 +437,17 @@ struct MorphfastMiniWidget : ModuleWidget {
 		addOutput(createOutputCentered<QuoJackPort>(mm2px(math::Vec(7.6200f, 119.3230f)), module, MorphfastMini::MAIN_OUTPUT));
 
 		addChild(createLightCentered<SmallLight<YellowLight>>(mm2px(math::Vec(11.4407f, 116.9840f)), module, MorphfastMini::ACTIVE_LIGHT));
+	}
+
+	// Apply a pending Swap on the UI thread, where knob params may be written.
+	void step() override {
+		ModuleWidget::step();
+		MorphfastMini* m = dynamic_cast<MorphfastMini*>(module);
+		if (m && m->swapRequested.exchange(false, std::memory_order_acquire)) {
+			float v = m->params[MorphfastMini::INIT_PARAM].getValue();
+			m->params[MorphfastMini::INIT_PARAM].setValue(m->params[MorphfastMini::TARGET_PARAM].getValue());
+			m->params[MorphfastMini::TARGET_PARAM].setValue(v);
+		}
 	}
 
 	void appendContextMenu(Menu* menu) override {
